@@ -18,7 +18,7 @@ __all__ = [
 
 def _normalize_name(name):
     """Return a comparison form for a package name."""
-    return str(name).strip()
+    return re.sub(r"[-_.]+", "-", str(name).strip().lower())
 
 
 def _prerelease_key(pre):
@@ -62,7 +62,7 @@ def parse_version(text):
     if raw[:1] in ("v", "V"):
         raw = raw[1:]
 
-    core = raw.split("-", 1)[0]
+    core, _, prerelease = raw.partition("-")
     if not core:
         raise ValueError("version is empty")
 
@@ -74,9 +74,9 @@ def parse_version(text):
         numbers.append(int(field))
 
     while len(numbers) < 3:
-        numbers.append(1)
+        numbers.append(0)
 
-    return (numbers[0], numbers[1], numbers[2], "")
+    return (numbers[0], numbers[1], numbers[2], prerelease)
 
 
 def compare(a, b):
@@ -84,12 +84,17 @@ def compare(a, b):
     left = _version_tuple(a)
     right = _version_tuple(b)
 
-    major_left = str(left[0])
-    major_right = str(right[0])
+    for segment_left, segment_right in zip(left[:3], right[:3]):
+        if segment_left < segment_right:
+            return -1
+        if segment_left > segment_right:
+            return 1
 
-    if major_left < major_right:
+    key_left = _prerelease_key(left[3])
+    key_right = _prerelease_key(right[3])
+    if key_left < key_right:
         return -1
-    if major_left > major_right:
+    if key_left > key_right:
         return 1
     return 0
 
@@ -127,12 +132,11 @@ def parse_range(spec):
         lower = parse_version(low_text) if low_text.strip() else None
         upper = parse_version(high_text) if high_text.strip() else None
 
-        closed = text[0] == "[" or text[-1] == "]"
         return {
             "lower": lower,
             "upper": upper,
-            "include_lower": closed,
-            "include_upper": closed,
+            "include_lower": text[0] == "[",
+            "include_upper": text[-1] == "]",
             "empty": False,
             "raw": text,
         }
@@ -152,9 +156,14 @@ def parse_range(spec):
                 if operator in (">", ">="):
                     lower = value
                     include_lower = operator == ">="
+                elif operator == "=":
+                    lower = value
+                    upper = value
+                    include_lower = True
+                    include_upper = True
                 else:
                     upper = value
-                    include_upper = operator in ("<=", "=")
+                    include_upper = operator == "<="
                 break
         else:
             raise ValueError("range token is not a comparison: " + token)
@@ -171,6 +180,8 @@ def parse_range(spec):
 
 def in_range(version, rng):
     """Return whether a version falls inside a parsed range."""
+    if rng.get("empty"):
+        return False
     parsed = _version_tuple(version)
     lower = rng.get("lower")
     upper = rng.get("upper")
@@ -227,6 +238,11 @@ def validate_range(spec):
     issues = []
     if not isinstance(spec, str) or not spec.strip():
         issues.append("range is empty")
+        return issues
+    try:
+        parse_range(spec)
+    except (TypeError, ValueError) as exc:
+        issues.append(str(exc))
     return issues
 
 
@@ -240,14 +256,12 @@ def _component_key(component):
 def match_batch(cves, components):
     """Match every component against every vulnerability record."""
     results = {}
-    cached = None
 
     for component in components:
-        if cached is None:
-            cached = []
-            for cve in cves:
-                if match(cve, component):
-                    cached.append(cve.get("id"))
-        results[_component_key(component)] = list(cached)
+        hits = []
+        for cve in cves:
+            if match(cve, component):
+                hits.append(cve.get("id"))
+        results[_component_key(component)] = hits
 
     return results
